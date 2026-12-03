@@ -9,6 +9,7 @@ process, so it runs as a single worker.
 Run: uvicorn app:app --port 8090   (on Cloudera AI: launch_app.py)
 """
 
+import io
 import json
 import math
 import mimetypes
@@ -26,7 +27,7 @@ from decimal import Decimal
 from functools import cache, lru_cache
 from pathlib import Path
 
-import pymupdf
+import pypdfium2 as pdfium
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -160,7 +161,7 @@ def ocr(doc: dict) -> tuple[dict, OCRResponse]:
         return _ocr(doc["doc_id"], doc["processed_at"])
 
 
-PDF = threading.Lock()  # PyMuPDF isn't thread-safe
+PDF = threading.Lock()  # PDFium isn't thread-safe
 
 
 @lru_cache(maxsize=64)
@@ -168,8 +169,13 @@ def page_png(sha256: str, s3_uri: str, n: int, dpi: int) -> bytes | None:
     """Page n (1-based) as PNG, or None past the last page."""
     with LAKE:
         data = pipeline.pdf_bytes({"sha256": sha256, "s3_uri": s3_uri})
-    with PDF, pymupdf.open(stream=data, filetype="pdf") as pdf:
-        return pdf[n - 1].get_pixmap(dpi=dpi).tobytes("png") if 1 <= n <= pdf.page_count else None
+    with PDF, pdfium.PdfDocument(data) as pdf:
+        if not 1 <= n <= len(pdf):
+            return None
+        image = pdf[n - 1].render(scale=dpi / 72).to_pil()
+    png = io.BytesIO()
+    image.save(png, "PNG")
+    return png.getvalue()
 
 
 # ---------- background jobs ----------

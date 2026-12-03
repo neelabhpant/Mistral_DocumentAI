@@ -16,10 +16,20 @@ import shutil
 from dataclasses import asdict, dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 import numpy as np
-import pymupdf
+import pypdfium2 as pdfium
 from PIL import Image, ImageFilter
+from reportlab.lib import colors
+from reportlab.lib.colors import HexColor
+from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfbase.pdfmetrics import stringWidth
+from reportlab.pdfgen.canvas import Canvas
+from reportlab.platypus import BaseDocTemplate, Frame, HRFlowable, PageTemplate, Paragraph, Spacer, Table
 
 from ap.config import AS_OF, BUYER, DATA
 
@@ -379,140 +389,227 @@ def expected_exceptions(data: dict) -> dict[str, list[dict]]:
 
 # ---------- PDF rendering ----------
 
-CSS = """
-body { font-family: sans-serif; font-size: 10px; color: #222; }
-h1 { font-size: 22px; margin: 0; }
-.muted { color: #666; }
-table.items { width: 100%; border-collapse: collapse; margin-top: 12px; }
-table.items th { text-align: left; border-bottom: 1px solid #333; padding: 4px; }
-table.items td { padding: 4px; border-bottom: 1px solid #ccc; }
-.r { text-align: right; }
-.note { border: 1px solid #b00; color: #b00; padding: 6px; margin-top: 10px; }
-.box { border: 1px solid #999; padding: 6px; }
-"""
+PAGE_WIDTH, PAGE_HEIGHT = letter
+MARGIN, MARGIN_BOTTOM = 58, 70  # the text area: 48 pt (60 at the bottom) plus a 10 pt body margin
+WIDTH = PAGE_WIDTH - 2 * MARGIN
+REGULAR, BOLD = "Helvetica", "Helvetica-Bold"
+INK, MUTED, RULE, LIGHT_RULE = HexColor("#222222"), HexColor("#666666"), HexColor("#333333"), HexColor("#cccccc")
+NAVY, ON_NAVY, NOTE, BOX = HexColor("#1f3a5f"), HexColor("#dfe7f1"), HexColor("#bb0000"), HexColor("#999999")
 
 
-def items_table(inv: Invoice, labels=("Item", "Description", "Qty", "Unit price", "Amount"), sku=True) -> str:
-    head = "".join(f'<th class="{"r" if i >= 2 else ""}">{h}</th>' for i, h in enumerate(labels))
-    rows = "".join(
-        f"<tr><td>{l.sku}</td><td>{l.description}</td><td class='r'>{l.qty}</td>"
-        f"<td class='r'>{money(l.unit_price)}</td><td class='r'>{money(l.amount)}</td></tr>"
-        for l in inv.lines
-    )
-    return f'<table class="items"><tr>{head}</tr>{rows}</table>'
+def para(markup: str, size: float = 10, bold: bool = False, color=INK, align: int = TA_LEFT) -> Paragraph:
+    """A paragraph of ReportLab markup (<b>, <br/>), line height 1.2."""
+    return Paragraph(markup, ParagraphStyle("p", fontName=BOLD if bold else REGULAR, fontSize=size, leading=size * 1.2,
+                                            textColor=color, alignment=align))
 
 
-def totals(inv: Invoice, label_total="Total due") -> str:
-    tax = f"<tr><td>Sales&nbsp;tax&nbsp;({inv.tax_rate * 100:.2f}%)</td><td class='r'>{money(inv.tax)}</td></tr>" if inv.tax_rate else ""
-    return (f"<table style='width: 45%; margin-left: 55%; margin-top: 8px;'>"
-            f"<tr><td>Subtotal</td><td class='r'>{money(inv.subtotal)}</td></tr>{tax}"
-            f"<tr><td><b>{label_total.replace(' ', '&nbsp;')}</b></td><td class='r'><b>USD&nbsp;{money(inv.total)}</b></td></tr></table>")
+def gap(points: float) -> Spacer:
+    return Spacer(0, points)
 
 
-def bank_block(inv: Invoice, title="Remit to") -> str:
-    note = f"<div class='note'>{inv.note}</div>" if inv.note else ""
-    return (f"{note}<div class='box' style='margin-top: 12px;'><b>{title}</b><br>{inv.bank_name}<br>"
-            f"Routing (ABA): {inv.routing_number}<br>Account: {inv.account_number}</div>")
+def cells(row: list, widths: list[float], padding: float = 3, **style) -> Table:
+    """One row of side-by-side cells, top-aligned (a layout table)."""
+    commands = [("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), padding),
+                ("RIGHTPADDING", (0, 0), (-1, -1), padding), ("TOPPADDING", (0, 0), (-1, -1), padding),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), padding)]
+    commands += [(k.upper(), (0, 0), (-1, -1), *v) for k, v in style.items()]
+    return Table([row], colWidths=widths, style=commands, hAlign="LEFT")
 
 
-def bill_to() -> str:
-    return f"<b>Bill to</b><br>{BUYER['name']}<br>{'<br>'.join(BUYER['address'])}<br>{BUYER['ap_email']}"
+def text_width(text: str, bold: bool = False) -> float:
+    return stringWidth(text, BOLD if bold else REGULAR, 10)
 
 
-def html_for(inv: Invoice, v: dict) -> str:
+def items_table(inv: Invoice, labels=("Item", "Description", "Qty", "Unit price", "Amount")) -> Table:
+    return line_items([list(labels)] + [[l.sku, l.description, str(l.qty), money(l.unit_price), money(l.amount)]
+                                        for l in inv.lines], description=1)
+
+
+def line_items(rows: list[list[str]], description: int, notes: tuple[int, ...] = ()) -> Table:
+    """The line-item table: bold header over a dark rule, light rules under the rows, the numbers in the last three
+    columns right-aligned (the header stays left-aligned). Columns fit their content and the description column takes
+    the rest of the width. A note row's text runs from the description column to the end, in grey."""
+    widths = [max(text_width(r[c], k == 0) for k, r in enumerate(rows) if k not in notes) + 8
+              for c in range(len(rows[0]))]
+    widths[description] += WIDTH - sum(widths)
+    style = [("FONT", (0, 0), (-1, 0), BOLD, 10), ("FONT", (0, 1), (-1, -1), REGULAR, 10),
+             ("TEXTCOLOR", (0, 0), (-1, -1), INK), ("ALIGN", (-3, 1), (-1, -1), "RIGHT"),
+             ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+             ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+             ("LINEBELOW", (0, 0), (-1, 0), 1, RULE), ("LINEBELOW", (0, 1), (-1, -1), 1, LIGHT_RULE)]
+    for r in notes:
+        style += [("SPAN", (description, r), (-1, r)), ("ALIGN", (description, r), (-1, r), "LEFT"),
+                  ("TEXTCOLOR", (description, r), (-1, r), MUTED)]
+    return Table(rows, colWidths=widths, style=style, hAlign="LEFT")
+
+
+def totals(inv: Invoice, label_total="Total due") -> Table:
+    """Subtotal, tax and total, right of center: two columns that fit their content, the total in bold."""
+    rows = [["Subtotal", money(inv.subtotal)]]
+    if inv.tax_rate:
+        rows.append([f"Sales tax ({inv.tax_rate * 100:.2f}%)", money(inv.tax)])
+    rows.append([label_total, f"USD {money(inv.total)}"])
+    widths = [max(text_width(r[c], k == len(rows) - 1) for k, r in enumerate(rows)) + 6 for c in (0, 1)]
+    style = [("FONT", (0, 0), (-1, -1), REGULAR, 10), ("FONT", (0, -1), (-1, -1), BOLD, 10),
+             ("TEXTCOLOR", (0, 0), (-1, -1), INK), ("ALIGN", (-1, 0), (-1, -1), "RIGHT"),
+             ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+             ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2)]
+    return Table([[""] + row for row in rows], colWidths=[0.55 * WIDTH] + widths, style=style, hAlign="LEFT")
+
+
+def bank_block(inv: Invoice, title="Remit to") -> list:
+    """The bank-change note, if any (red box), then the boxed payment instructions."""
+    out = []
+    if inv.note:
+        out += [gap(10), cells([para(escape(inv.note), color=NOTE)], [WIDTH], padding=7, box=(1, NOTE))]
+    body = (f"<b>{title}</b><br/>{escape(inv.bank_name)}<br/>Routing (ABA): {inv.routing_number}"
+            f"<br/>Account: {inv.account_number}")
+    return out + [gap(12), cells([para(body)], [WIDTH], padding=7, box=(1, BOX))]
+
+
+def bill_to() -> Paragraph:
+    return para(f"<b>Bill to</b><br/>{escape(BUYER['name'])}<br/>{'<br/>'.join(map(escape, BUYER['address']))}"
+                f"<br/>{escape(BUYER['ap_email'])}")
+
+
+def story_for(inv: Invoice, v: dict) -> list:
+    """The invoice's flowables in the vendor's layout: classic, banner, compact, letterhead or ledger."""
     d, due = inv.invoice_date.strftime("%B %d, %Y"), inv.due_date.strftime("%B %d, %Y")
-    vend = f"<b>{v['name']}</b><br>{v['address']}<br>Tax ID: {v['tax_id']}"
+    name, address = escape(v["name"]), escape(v["address"])
     if inv.layout == "classic":
-        return f"""
-<table style="width:100%"><tr><td>{vend}</td><td class="r"><h1>INVOICE</h1>
-Invoice #: {inv.invoice_number}<br>Date: {d}<br>PO #: {inv.po_number}<br>Terms: {inv.terms}<br>Due: {due}</td></tr></table>
-<p>{bill_to()}</p>{items_table(inv)}{totals(inv)}{bank_block(inv)}"""
+        vend = para(f"<b>{name}</b><br/>{address}<br/>Tax ID: {v['tax_id']}")
+        head = [para("INVOICE", 22, bold=True, align=TA_RIGHT),
+                para(f"Invoice #: {inv.invoice_number}<br/>Date: {d}<br/>PO #: {inv.po_number}<br/>Terms: {inv.terms}"
+                     f"<br/>Due: {due}", align=TA_RIGHT)]
+        return [cells([vend, head], [WIDTH / 2, WIDTH / 2]), gap(9), bill_to(), gap(12), items_table(inv), gap(8),
+                totals(inv), *bank_block(inv)]
     if inv.layout == "banner":
-        return f"""
-<div style="background-color:#1f3a5f; padding:10px;"><b style="color:#ffffff; font-size:18px;">{v['name']}</b><br>
-<span style="color:#dfe7f1;">{v['address']} | Tax ID {v['tax_id']}</span></div>
-<h1 style="margin-top:10px;">Tax Invoice</h1>
-<table style="width:100%"><tr><td>{bill_to()}</td><td>
-<table><tr><td class="muted">Invoice No.</td><td>{inv.invoice_number}</td></tr>
-<tr><td class="muted">Invoice Date</td><td>{d}</td></tr><tr><td class="muted">Purchase Order</td><td>{inv.po_number}</td></tr>
-<tr><td class="muted">Payment Terms</td><td>{inv.terms}</td></tr><tr><td class="muted">Due Date</td><td>{due}</td></tr></table>
-</td></tr></table>{items_table(inv, ("Product code", "Description", "Quantity", "Price", "Line total"))}{totals(inv, "Amount due")}
-{bank_block(inv, "Payment by ACH")}"""
+        banner = [para(name, 18, bold=True, color=colors.white), gap(1),
+                  para(f"{address} | Tax ID {v['tax_id']}", color=ON_NAVY)]
+        facts = [("Invoice No.", inv.invoice_number), ("Invoice Date", d), ("Purchase Order", inv.po_number),
+                 ("Payment Terms", inv.terms), ("Due Date", due)]
+        facts = Table([[para(label, color=MUTED), para(value)] for label, value in facts], colWidths=[77, 86],
+                      style=[("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 3),
+                             ("RIGHTPADDING", (0, 0), (-1, -1), 3), ("TOPPADDING", (0, 0), (-1, -1), 2),
+                             ("BOTTOMPADDING", (0, 0), (-1, -1), 2)], hAlign="LEFT")
+        return [cells([banner], [WIDTH], padding=10, background=(NAVY,), toppadding=(6.5,)), gap(8),
+                para("Tax Invoice", 22, bold=True),
+                gap(1), cells([bill_to(), facts], [306.5, WIDTH - 306.5]), gap(13),
+                items_table(inv, ("Product code", "Description", "Quantity", "Price", "Line total")), gap(8),
+                totals(inv, "Amount due"), *bank_block(inv, "Payment by ACH")]
     if inv.layout == "compact":
-        return f"""
-<p style="font-size:14px;"><b>{v['name']}</b></p><p class="muted">{v['address']} - EIN {v['tax_id']}</p>
-<table style="width:100%; margin-top:8px;" class="box"><tr><td><b>Bill No.</b> {inv.invoice_number}</td>
-<td><b>Dated</b> {inv.invoice_date.strftime('%m/%d/%Y')}</td><td><b>Your ref</b> {inv.po_number}</td></tr>
-<tr><td><b>Terms</b> {inv.terms}</td><td><b>Due</b> {inv.due_date.strftime('%m/%d/%Y')}</td><td></td></tr></table>
-<p>{bill_to()}</p>{items_table(inv, ("SKU", "Item", "Qty", "Rate", "Amount"))}{totals(inv, "Balance due")}{bank_block(inv, "Wire / ACH instructions")}"""
+        refs = Table([[para(f"<b>Bill No.</b> {inv.invoice_number}"), para(f"<b>Dated</b> {inv.invoice_date:%m/%d/%Y}"),
+                       para(f"<b>Your ref</b> {inv.po_number}")],
+                      [para(f"<b>Terms</b> {inv.terms}"), para(f"<b>Due</b> {inv.due_date:%m/%d/%Y}"), ""]],
+                     colWidths=[158, 150, WIDTH - 14 - 308], hAlign="LEFT",
+                     style=[("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+                            ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2)])
+        return [para(f"<b>{name}</b>", 14), gap(14), para(f"{address} - EIN {v['tax_id']}", color=MUTED), gap(11),
+                cells([refs], [WIDTH], padding=7, box=(1, BOX)), gap(12.5), bill_to(), gap(12),
+                items_table(inv, ("SKU", "Item", "Qty", "Rate", "Amount")), gap(8), totals(inv, "Balance due"),
+                *bank_block(inv, "Wire / ACH instructions")]
     if inv.layout == "letterhead":
-        return f"""
-<p style="text-align:center; font-size:16px;"><b>{v['name'].upper()}</b></p>
-<p style="text-align:center;" class="muted">{v['address']}<br>Federal Tax ID {v['tax_id']}</p>
-<hr><p>{bill_to()}</p>
-<p>Invoice number <b>{inv.invoice_number}</b>, issued {d}, against purchase order <b>{inv.po_number}</b>.
-Payment terms: {inv.terms}; payment is due by {due}.</p>
-{items_table(inv)}{totals(inv)}{bank_block(inv, "Please remit payment to")}
-<p class="muted" style="margin-top:10px;">Thank you for your business.</p>"""
-    # ledger: long line list that spans two pages
-    return f"""
-<table style="width:100%"><tr><td><h1>{v['name']}</h1>{v['address']}<br>Tax ID {v['tax_id']}</td>
-<td class="r"><b>INVOICE {inv.invoice_number}</b><br>Date {d}<br>Customer PO {inv.po_number}<br>{inv.terms}, due {due}</td></tr></table>
-<p>{bill_to()}</p>
-<table class="items"><tr><th>#</th><th>Catalog no.</th><th>Description</th><th class="r">Qty</th><th class="r">Unit</th><th class="r">Ext. price</th></tr>
-{''.join(f"<tr><td>{n}</td><td>{l.sku}</td><td>{l.description}</td><td class='r'>{l.qty}</td><td class='r'>{money(l.unit_price)}</td><td class='r'>{money(l.amount)}</td></tr><tr><td></td><td></td><td class='muted' colspan='4'>Lot {inv.invoice_number[-3:]}{n:02d}, ships from Ann Arbor DC, hazard class: none</td></tr>" for n, l in enumerate(inv.lines, 1))}
-</table>{totals(inv)}{bank_block(inv)}"""
+        letter_text = (f"Invoice number <b>{inv.invoice_number}</b>, issued {d}, against purchase order "
+                       f"<b>{inv.po_number}</b>. Payment terms: {inv.terms}; payment is due by {due}.")
+        return [para(f"<b>{name.upper()}</b>", 16, align=TA_CENTER), gap(20),
+                para(f"{address}<br/>Federal Tax ID {v['tax_id']}", color=MUTED, align=TA_CENTER), gap(11),
+                HRFlowable(width="100%", thickness=1.2, color=RULE, spaceBefore=0, spaceAfter=11), bill_to(), gap(10),
+                para(letter_text), gap(12), items_table(inv), gap(8), totals(inv),
+                *bank_block(inv, "Please remit payment to"), gap(10),
+                para("Thank you for your business.", color=MUTED)]
+    # ledger: a long line list with a note under each item, over two pages
+    vend = [para(name, 22, bold=True), para(f"{address}<br/>Tax ID {v['tax_id']}")]
+    head_lines = [f"INVOICE {inv.invoice_number}", f"Date {d}", f"Customer PO {inv.po_number}",
+                  f"{inv.terms}, due {due}"]
+    head = para(f"<b>{head_lines[0]}</b><br/>{'<br/>'.join(head_lines[1:])}", align=TA_RIGHT)
+    head_width = max(text_width(line, k == 0) for k, line in enumerate(head_lines)) + 6
+    rows, notes = [["#", "Catalog no.", "Description", "Qty", "Unit", "Ext. price"]], []
+    for n, l in enumerate(inv.lines, 1):
+        rows.append([str(n), l.sku, l.description, str(l.qty), money(l.unit_price), money(l.amount)])
+        note = f"Lot {inv.invoice_number[-3:]}{n:02d}, ships from Ann Arbor DC, hazard class: none"
+        rows.append(["", "", note, "", "", ""])
+        notes.append(len(rows) - 1)
+    return [cells([vend, head], [WIDTH - head_width, head_width]), gap(9), bill_to(), gap(12),
+            line_items(rows, description=2, notes=tuple(notes)), gap(8), totals(inv), *bank_block(inv)]
 
 
 def render(inv: Invoice, v: dict, path: Path) -> None:
-    story = pymupdf.Story(html=html_for(inv, v), user_css=CSS)
+    """Typeset the invoice (US letter, footer on every page), as a scan if it's one."""
+    footer = f"{v['name']}  |  Invoice {inv.invoice_number}  |  Page {{}} of {{}}"
+
+    class Numbered(Canvas):
+        """Draws the footer once the page count is known."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.pages = []
+
+        def showPage(self):
+            self.pages.append(dict(self.__dict__))
+            self._startPage()
+
+        def save(self):
+            for n, state in enumerate(self.pages, 1):
+                self.__dict__.update(state)
+                self.setFont(REGULAR, 7)
+                self.setFillGray(0.45)
+                self.drawString(48, 30, footer.format(n, len(self.pages)))
+                super().showPage()
+            super().save()
+
     buf = io.BytesIO()
-    writer = pymupdf.DocumentWriter(buf)
-    mediabox = pymupdf.paper_rect("letter")
-    where = mediabox + (48, 48, -48, -60)
-    more = True
-    while more:
-        dev = writer.begin_page(mediabox)
-        more, _ = story.place(where)
-        story.draw(dev)
-        writer.end_page()
-    writer.close()
-    doc = pymupdf.open("pdf", buf.getvalue())
-    for n, page in enumerate(doc, 1):
-        page.insert_text((48, mediabox.height - 30), f"{v['name']}  |  Invoice {inv.invoice_number}  |  Page {n} of {doc.page_count}",
-                         fontsize=7, color=(0.45, 0.45, 0.45))
+    doc = BaseDocTemplate(buf, pagesize=letter, title=f"Invoice {inv.invoice_number}", author=v["name"], creator="",
+                          invariant=True)
+    area = Frame(MARGIN, MARGIN_BOTTOM, WIDTH, PAGE_HEIGHT - MARGIN - MARGIN_BOTTOM, leftPadding=0, rightPadding=0,
+                 topPadding=0, bottomPadding=0)
+    doc.addPageTemplates([PageTemplate(frames=[area])])
+    doc.build(story_for(inv, v), canvasmaker=Numbered)
+    data = buf.getvalue()
     if inv.scanned:
         smudge = {"total": money(inv.total), "invoice_number": inv.invoice_number}.get(inv.smudge)
-        doc = scan(doc, random.Random(inv.doc_id), smudge)
-    doc.save(path, garbage=4, deflate=True)
+        data = scan(data, random.Random(inv.doc_id), smudge, f"Invoice {inv.invoice_number}", v["name"])
+    path.write_bytes(data)
 
 
-def scan(doc, rng: random.Random, smudge: str | None = None):
+def scan(pdf: bytes, rng: random.Random, smudge: str | None, title: str, author: str) -> bytes:
     """Make a clean PDF look like a mediocre office scan: raster, slight skew, noise, blur, JPEG.
     With smudge (text on the page), it becomes a fax-quality copy with an ink blot over that text."""
-    out = pymupdf.open()
+    buf = io.BytesIO()
+    out = Canvas(buf, invariant=True)
+    out.setTitle(title)
+    out.setAuthor(author)
+    out.setCreator("")
     dpi, noise, blur, quality = (110, 22, 0.9, 40) if smudge else (150, 14, 0.6, 55)
-    for page in doc:
-        pix = page.get_pixmap(dpi=dpi)
-        img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples).convert("L")
-        if smudge:
-            arr = np.asarray(img).astype(np.float32)
-            yy, xx = np.mgrid[0:img.height, 0:img.width]
-            for r in page.search_for(smudge):
-                r = r * (dpi / 72)
-                cx, cy = r.x0 + r.width * 0.62, (r.y0 + r.y1) / 2  # covers the right part of the value
-                rx, ry = r.width * 0.42, r.height * 0.9
-                blot = np.exp(-(((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2) ** 1.5)
-                arr = arr * (1 - 0.82 * blot) + 60 * 0.82 * blot
-            img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
-        img = img.rotate(rng.uniform(0.5, 1.5) * rng.choice([-1, 1]), fillcolor=255, resample=Image.BICUBIC)
-        arr = np.asarray(img).astype(np.int16) + np.random.default_rng(rng.randint(0, 10**6)).normal(0, 14, (img.height, img.width)).astype(np.int16)
-        img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.6))
-        jpg = io.BytesIO()
-        img.save(jpg, "JPEG", quality=55)
-        p = out.new_page(width=page.rect.width, height=page.rect.height)
-        p.insert_image(p.rect, stream=jpg.getvalue())
-    return out
+    with pdfium.PdfDocument(pdf) as doc:
+        for page in doc:
+            width, height = page.get_size()
+            img = page.render(scale=dpi / 72).to_pil().convert("L")
+            if smudge:
+                arr = np.asarray(img).astype(np.float32)
+                yy, xx = np.mgrid[0:img.height, 0:img.width]
+                text = page.get_textpage()
+                search = text.search(smudge)
+                while (found := search.get_next()) is not None:  # (first character, count)
+                    # The value's box: its characters' loose boxes (advance width, font ascent to descent)
+                    boxes = [text.get_charbox(i, loose=True) for i in range(found[0], sum(found))]
+                    left, bottom, right, top = zip(*boxes)  # points, from the bottom left
+                    x0, y0, x1, y1 = (v * dpi / 72
+                                      for v in (min(left), height - max(top), max(right), height - min(bottom)))
+                    cx, cy = x0 + (x1 - x0) * 0.62, (y0 + y1) / 2  # covers the right part of the value
+                    rx, ry = (x1 - x0) * 0.42, (y1 - y0) * 0.9
+                    blot = np.exp(-(((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2) ** 1.5)
+                    arr = arr * (1 - 0.82 * blot) + 60 * 0.82 * blot
+                img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
+            img = img.rotate(rng.uniform(0.5, 1.5) * rng.choice([-1, 1]), fillcolor=255, resample=Image.BICUBIC)
+            arr = np.asarray(img).astype(np.int16) + np.random.default_rng(rng.randint(0, 10**6)).normal(0, 14, (img.height, img.width)).astype(np.int16)
+            img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.6))
+            jpg = io.BytesIO()
+            img.save(jpg, "JPEG", quality=55)
+            out.setPageSize((width, height))
+            out.drawImage(ImageReader(io.BytesIO(jpg.getvalue())), 0, 0, width, height)
+            out.showPage()
+    out.save()
+    return buf.getvalue()
 
 
 # ---------- output ----------

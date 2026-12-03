@@ -12,7 +12,7 @@ import time
 import unittest
 from pathlib import Path
 
-import pymupdf
+from reportlab.pdfgen import canvas
 
 from tests import fakes
 
@@ -266,11 +266,14 @@ class AppTest(unittest.TestCase):
         self.assertNotIn(result["doc_id"], [r["doc_id"] for r in client.get("/api/queue").json()["rows"]])
 
     def test_upload(self):
-        pdf = pymupdf.open()
-        pdf.new_page().insert_text((72, 72), "Acme Widgets Ltd\nInvoice # AC-1001\nTotal due 10.00")
+        buf = io.BytesIO()
+        pdf = canvas.Canvas(buf)
+        for n, line in enumerate(["Acme Widgets Ltd", "Invoice # AC-1001", "Total due 10.00"]):
+            pdf.drawString(72, 770 - 14 * n, line)
+        pdf.save()
         self.addCleanup(reset_uploads)
         r = client.post("/api/ingest", headers={"X-DocAI": "1"},
-                        files={"file": ("../../Acme invoice.PDF", pdf.tobytes(), "application/pdf")})
+                        files={"file": ("../../Acme invoice.PDF", buf.getvalue(), "application/pdf")})
         job = wait(r)
         self.assertEqual(job["state"], "done", job["error"])
         doc = next(d for d in client.get("/api/docs").json()["docs"] if d["doc_id"] == job["result"]["doc_id"])

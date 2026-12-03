@@ -12,6 +12,7 @@ install(tmp_dir) wires them in. Call it before anything imports ap.config, which
 
 import base64
 import csv
+import ctypes
 import hashlib
 import json
 import os
@@ -30,7 +31,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-import pymupdf
+import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 
 REPO = Path(__file__).resolve().parent.parent
 DATA = REPO / "data" / "ap"
@@ -161,7 +163,7 @@ DPI = 200  # OCR 4.1 gives boxes in pixels of a 200 dpi page image
 TITLE_PT, ROW_PT, WRAP_PT = 13, 3, 280  # bigger type is a title; one row within 3 pt; a line this wide may wrap
 SMUDGE = 0.41  # confidence of the field under an ink smudge
 PLACEHOLDER = re.compile(r"\[(tbl-\d+\.md)\]\(\1\)")
-PDF = threading.Lock()  # PyMuPDF isn't thread-safe, and pipeline.process runs OCR calls in a thread pool
+PDF = threading.Lock()  # PDFium isn't thread-safe, and pipeline.process runs OCR calls in a thread pool
 
 
 @cache
@@ -218,8 +220,8 @@ def unknown_annotation(text: str) -> dict:
 def text_pdf(data: bytes, doc_id: str | None):
     """The PDF to take text positions from: the file itself, or for a scan (no text layer) the clean invoice
     regenerated from the seed, which has the same layout."""
-    pdf = pymupdf.open(stream=data, filetype="pdf")
-    if doc_id is None or any(page.get_text().strip() for page in pdf):
+    pdf = pdfium.PdfDocument(data)
+    if doc_id is None or any(page_text(page).strip() for page in pdf):
         return pdf
     pdf.close()
     path = TMP / "clean" / f"{doc_id}.pdf"
@@ -230,7 +232,66 @@ def text_pdf(data: bytes, doc_id: str | None):
         invoice = replace(invoices[doc_id], scanned=False)
         path.parent.mkdir(parents=True, exist_ok=True)
         render(invoice, vendors[invoice.vendor_id], path)
-    return pymupdf.open(path)
+    return pdfium.PdfDocument(path)
+
+
+def page_text(page) -> str:
+    return page.get_textpage().get_text_range()
+
+
+def text_blocks(page) -> list[dict]:
+    """The page's text from PDFium as blocks of lines of spans, each with a box in points from the top left (the shape
+    layout() reads). A span is one PDF text object; a line, the spans along one baseline with no column gap between
+    them; a block, the lines of one paragraph (baselines a line height apart) or one table row. Boxes are made of the
+    characters' loose boxes (advance width, font ascent to descent)."""
+    textpage, height = page.get_textpage(), page.get_height()
+    x, y = ctypes.c_double(), ctypes.c_double()
+    spans = []
+    for i in range(textpage.count_chars()):
+        if pdfium_c.FPDFText_IsGenerated(textpage.raw, i):  # the spaces and line breaks PDFium adds
+            continue
+        obj = ctypes.cast(pdfium_c.FPDFText_GetTextObject(textpage.raw, i), ctypes.c_void_p).value
+        x0, y0, x1, y1 = textpage.get_charbox(i, loose=True)
+        pdfium_c.FPDFText_GetCharOrigin(textpage.raw, i, x, y)
+        char = (chr(pdfium_c.FPDFText_GetUnicode(textpage.raw, i)), (x0, height - y1, x1, height - y0),
+                pdfium_c.FPDFText_GetFontSize(textpage.raw, i), height - y.value)
+        if spans and spans[-1][0] == obj:
+            spans[-1][1].append(char)
+        else:
+            spans.append((obj, [char]))
+
+    lines = []
+    for _, chars in spans:
+        ink = [char for char in chars if not char[0].isspace()]
+        if not ink:
+            continue
+        span = {"bbox": _union([box for _, box, _, _ in ink]), "text": "".join(c for c, _, _, _ in chars),
+                "size": max(size for _, _, size, _ in chars), "baseline": ink[0][3]}
+        line = lines[-1] if lines else None
+        gap = span["bbox"][0] - line["bbox"][2] if line else None
+        if line and abs(span["baseline"] - line["baseline"]) < 0.25 * span["size"] and \
+                -1 <= gap <= 0.5 * span["size"]:  # a word space, not a column gap
+            if gap > 0.1 * span["size"] and not line["spans"][-1]["text"][-1:].isspace() and \
+                    not span["text"][:1].isspace():
+                span["text"] = " " + span["text"]
+            line["spans"].append(span)
+            line["bbox"] = _union([line["bbox"], span["bbox"]])
+        else:
+            lines.append({"bbox": span["bbox"], "spans": [span], "baseline": span["baseline"]})
+
+    blocks = []
+    for line in lines:
+        prev = blocks[-1]["lines"][-1] if blocks else None
+        box, size = line["bbox"], max(s["size"] for s in line["spans"])
+        drop = line["baseline"] - prev["baseline"] if prev else None
+        same_row = prev and abs(drop) < 0.25 * size and box[0] > prev["bbox"][2]
+        next_line = prev and 0.5 * size < drop <= 1.3 * size and box[0] < prev["bbox"][2] and box[2] > prev["bbox"][0]
+        if same_row or next_line:
+            blocks[-1]["lines"].append(line)
+            blocks[-1]["bbox"] = _union([blocks[-1]["bbox"], box])
+        else:
+            blocks.append({"bbox": box, "lines": [line]})
+    return blocks
 
 
 def _union(rects) -> list[float]:
@@ -267,7 +328,7 @@ def layout(page, fix) -> list[dict]:
     is a title and the small print at the bottom the footer. The line-item table, from its first row of four or more
     columns to the row before Subtotal, is one block whose cells are the PDF's text spans."""
     parts = []
-    for b in page.get_text("dict", flags=0)["blocks"]:  # flags=0: ligatures expanded, odd spaces as spaces
+    for b in text_blocks(page):
         lines = []
         for line in b.get("lines", []):
             spans = [(s["bbox"], fix(" ".join(s["text"].split()))) for s in line["spans"] if s["text"].strip()]
@@ -280,7 +341,7 @@ def layout(page, fix) -> list[dict]:
             group = [line for line in lines if line["big"] == big]
             if group:
                 rect = _union(line["rect"] for line in group)
-                found.append({"type": "title" if big else "footer" if rect[1] > 0.92 * page.rect.height else "text",
+                found.append({"type": "title" if big else "footer" if rect[1] > 0.92 * page.get_height() else "text",
                               "rect": rect, "rows": _unwrap(_rows([(line["rect"], line["text"]) for line in group])),
                               "cells": _rows([span for line in group for span in line["spans"]])})
         parts += sorted(found, key=lambda p: p["rect"][1])
@@ -355,7 +416,7 @@ def ocr_page(page, index: int, rng: random.Random, lo: float, hi: float, lows: l
     words = scores(markdown, rng, lo, hi, lows)
     confs = [w["confidence"] for w in words] + [w["confidence"] for t in tables for w in t["word_confidence_scores"]]
     return {"index": index, "markdown": markdown, "images": [], "tables": tables, "blocks": blocks,
-            "dimensions": {"dpi": DPI, "width": round(page.rect.width * px), "height": round(page.rect.height * px)},
+            "dimensions": {"dpi": DPI, "width": round(page.get_width() * px), "height": round(page.get_height() * px)},
             "confidence_scores": {"average_page_confidence_score": round(sum(confs) / len(confs), 4),
                                   "minimum_page_confidence_score": min(confs),
                                   "word_confidence_scores": words} if confs else None}
@@ -374,7 +435,7 @@ def ocr_response(data: bytes, model: str):
     if DELAY and (truth is None or truth["set"] == "live"):  # a live ingest's OCR call takes a moment
         time.sleep(DELAY)
     with PDF, text_pdf(data, doc_id) as pdf:
-        fields = annotation(doc_id) if truth else unknown_annotation("".join(page.get_text() for page in pdf))
+        fields = annotation(doc_id) if truth else unknown_annotation("".join(page_text(page) for page in pdf))
         smudged = {truth["smudge"]: (None, SMUDGE)} if truth and truth["smudge"] else {}
         lows, swaps = [], []  # (text as printed, confidence) and (true value, value read) as printed
         for field, (value, conf) in {**smudged, **OVERRIDES.get(doc_id, {})}.items():
@@ -497,7 +558,7 @@ def install(tmp_dir: Path, overrides: dict | None = None, project_key: bool = Tr
     ocr.get_client = pipeline.get_client = app.get_client = get_client
     app.Mistral = FakeMistral
     ocr.load_dotenv = lambda *args, **kwargs: False  # the project key is what set_project_key says
-    app.PDF = PDF  # one PyMuPDF lock for the app's page images and the fake OCR
+    app.PDF = PDF  # one PDFium lock for the app's page images and the fake OCR
     return app
 
 

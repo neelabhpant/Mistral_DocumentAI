@@ -105,7 +105,8 @@ python deploy_app.py                          # Application + Job
 ```
 
 `python -m ap.generate --vendors 15 --seed 7` regenerates `data/ap/`. With that seed you get the data the repo ships:
-the same tables and ground truth, and PDFs that render identically.
+the same tables and ground truth, and invoice PDFs with the same content and layouts. The generator typesets with
+ReportLab and the shipped PDFs were typeset with an earlier version of it, so spacing and column widths differ slightly.
 
 The app and the Job run on a Python 3.12 runtime and install `requirements.txt` on first start (`ensure_deps.py`).
 
